@@ -23,6 +23,7 @@ The uploader will:
 - Watch `VoidScout.lua` for changes (5s polling)
 - Upload new fights while uploads are allowed in VoidScout (nothing at all in local-only mode)
 - If you also play **WoW Forever**, upload your Forever fights too (only fights, and only if you allowed uploads in Forever's VoidScout). They're kept apart from retail and never count toward retail scores.
+- On **WoW Forever**, send the battlegrounds of each character you ticked **Share my battlegrounds on voidscout.io** for in VoidHonor (off until you tick it). Untick it and the uploader asks the site to delete them.
 - Auto-update itself when new versions ship
 
 ## What about Windows SmartScreen warning?
@@ -50,6 +51,11 @@ Nothing until you choose **Allow uploads** in VoidScout's consent dialog (right-
 - **Player profiles** the addon recorded (names, realms, classes, gear of players you grouped with or inspected)
 - **Your combat log** (`Logs/WoWCombatLog-*.txt`), one piece per boss fight and per Mythic+ trash section, so the fights can be scored
 - With **damage-sim sharing** on (optional, off by default): the same combat-log pieces are marked for the voidscout.io damage simulator, which stores players under anonymous IDs
+
+Separately, only for WoW Forever characters you ticked **Share my battlegrounds** for in VoidHonor:
+- **Your battlegrounds** from `VoidHonor.lua`: map, won or lost, minutes, Rank Points, Honor, honorable kills, your level
+- **Your own totals per match** read from your combat log on your PC: damage (and the part on enemy players), healing, damage taken, killing blows, deaths and your top 5 damage spells. The log itself is not uploaded, and no other player's name or numbers are sent.
+- A random key this PC makes once, so only this uploader can add to or delete that character's battlegrounds
 
 **Not uploaded:** chat messages, account credentials, bags, or any other files. Switching VoidScout to local-only stops all uploads.
 

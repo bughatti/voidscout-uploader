@@ -9,3 +9,8 @@ import "os"
 func readShared(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
+
+// openShared opens a file for streaming (combat logs WoW is still writing).
+func openShared(path string) (*os.File, error) {
+	return os.Open(path)
+}

@@ -19,6 +19,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,6 +32,12 @@ const (
 type foreverState struct {
 	LastUploadedTs int64 `json:"last_uploaded_ts"` // upload Forever fights newer than this
 	LastOptOutTs   int64 `json:"last_opt_out_ts"`  // last Forever opt-out request sent
+	// shared battlegrounds (foreverbgs.go): "Name-Surname|start" -> sent (1) / sent with its log (2)
+	BgSent map[string]int `json:"bg_sent,omitempty"`
+	// characters whose sharing was turned off and whose matches the server was told to delete
+	BgWithdrawn map[string]bool `json:"bg_withdrawn,omitempty"`
+	// this PC's random key: the server lets only it add to or delete what it shared
+	BgKey string `json:"bg_key,omitempty"`
 }
 
 func foreverStatePath() string {
@@ -191,7 +198,32 @@ func runForeverLoop(apiBase string, dryRun, verbose bool) {
 	var lastPath string
 	var lastMod time.Time
 	var lastSize int64
+	bgSeen := map[string]string{} // VoidHonor.lua -> "mtime|size" last handled
 	for {
+		// battlegrounds shared from VoidHonor (opt-in per character, foreverbgs.go)
+		svs, logs := detectForeverVoidHonorPaths()
+		for i, p := range svs {
+			st, err := os.Stat(p)
+			if err != nil {
+				continue
+			}
+			// the hour is part of it: a combat log that shows up after its match was sent is looked for
+			// again every hour (for 2 days), even while VoidHonor.lua doesn't change (Codex 12-02)
+			sig := st.ModTime().String() + "|" + strconv.FormatInt(st.Size(), 10) + "|" + strconv.FormatInt(time.Now().Unix()/3600, 10)
+			if bgSeen[p] == sig {
+				continue
+			}
+			fst := loadForeverState()
+			done := runForeverBgsOnce(fst, p, logs[i], apiBase, dryRun, verbose)
+			if !dryRun {
+				if err := saveForeverState(fst); err != nil {
+					log.Printf("forever bgs: warning: failed to persist state: %v", err)
+				}
+			}
+			if done {
+				bgSeen[p] = sig
+			}
+		}
 		if p := detectForeverSavedVariablesPath(); p != "" {
 			if st, err := os.Stat(p); err == nil && (p != lastPath || !st.ModTime().Equal(lastMod) || st.Size() != lastSize) {
 				if p != lastPath {
