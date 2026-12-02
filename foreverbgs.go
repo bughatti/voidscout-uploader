@@ -54,6 +54,7 @@ type BgMatch struct {
 // voidHonorFile: one account's VoidHonor.lua, read.
 type voidHonorFile struct {
 	share   map[string]bool // who -> ticked (true) or unticked (false); absent = never chosen
+	names   map[string]bool // "Share names of players in my battlegrounds": who -> ticked
 	matches map[string][]BgMatch
 }
 
@@ -82,17 +83,19 @@ func parseVoidHonor(path string) (*voidHonorFile, error) {
 	if err := doFileShared(L, path); err != nil {
 		return nil, fmt.Errorf("execute lua: %w", err)
 	}
-	out := &voidHonorFile{share: map[string]bool{}, matches: map[string][]BgMatch{}}
+	out := &voidHonorFile{share: map[string]bool{}, names: map[string]bool{}, matches: map[string][]BgMatch{}}
 	db, ok := L.GetGlobal("VoidHonorDB").(*lua.LTable)
 	if !ok {
 		return out, nil
 	}
-	if sh, ok := db.RawGetString("shareBgs").(*lua.LTable); ok {
-		sh.ForEach(func(k, v lua.LValue) {
-			if k.Type() == lua.LTString && v.Type() == lua.LTBool {
-				out.share[k.String()] = lua.LVAsBool(v)
-			}
-		})
+	for field, dst := range map[string]map[string]bool{"shareBgs": out.share, "shareNames": out.names} {
+		if sh, ok := db.RawGetString(field).(*lua.LTable); ok {
+			sh.ForEach(func(k, v lua.LValue) {
+				if k.Type() == lua.LTString && v.Type() == lua.LTBool {
+					dst[k.String()] = lua.LVAsBool(v)
+				}
+			})
+		}
 	}
 	bgs, ok := db.RawGetString("bgs").(*lua.LTable)
 	if !ok {
@@ -244,7 +247,145 @@ func runForeverBgsOnce(fst *foreverState, svPath, logsDir, apiBase string, dryRu
 			}
 		}
 	}
+	if !runForeverNamesOnce(fst, vh, logsDir, apiBase, dryRun, verbose) {
+		ok = false
+	}
 	return ok
+}
+
+// names per upload, and the most a character's sharing is looked at in one pass
+const bgNamesBatch = 1000
+
+// runForeverNamesOnce: for characters ticked "Share names of players in my battlegrounds", the
+// other players ("Name-Surname", both sides) that the combat log names inside each of their
+// matches go to /api/forever/ingest/names, once per match. Only the names: not the match, not
+// who did what. The site looks each one up on Blizzard's public API (WoW Forever has no ladders
+// to find players from). A match no log covers is given up 2 days after it ended.
+func runForeverNamesOnce(fst *foreverState, vh *voidHonorFile, logsDir, apiBase string, dryRun, verbose bool) bool {
+	if fst.NameSent == nil {
+		fst.NameSent = map[string]bool{}
+	}
+	whos := make([]string, 0, len(vh.names))
+	for w, on := range vh.names {
+		if on {
+			whos = append(whos, w)
+		}
+	}
+	sort.Strings(whos)
+	ok := true
+	now := time.Now().Unix()
+	for _, who := range whos {
+		var wins []bgWindow
+		for _, m := range vh.matches[who] {
+			if m.Mins <= 0 || fst.NameSent[bgKey(who, m.At)] {
+				continue
+			}
+			// strictly inside the match: no one met in town before or after it
+			wins = append(wins, bgWindow{From: m.At, To: m.At + int64(m.Mins)*60, Key: m.At, Mins: int64(m.Mins), MapID: m.MapID})
+		}
+		if len(wins) == 0 {
+			continue
+		}
+		names, err := readBgNames(logsDir, who, wins)
+		if err != nil {
+			log.Printf("forever names: combat logs: %v", err)
+			ok = false
+			continue
+		}
+		// matches go up in batches of up to bgNamesBatch names; each batch's matches are marked sent
+		// as soon as it is taken, so a later failure never sends them again (Codex 12-02)
+		sort.Slice(wins, func(a, b int) bool { return wins[a].From < wins[b].From })
+		total, matches := 0, 0
+		for _, w := range wins {
+			if len(names[w.Key]) > 0 {
+				total += len(names[w.Key])
+				matches++
+			} else if now > w.To+int64(bgLogLookFor/time.Second) {
+				fst.NameSent[bgKey(who, w.Key)] = true // no log covered it, and none will now
+			}
+		}
+		if total == 0 {
+			continue
+		}
+		log.Printf("forever names: %s: %d names from %d battlegrounds to send", who, total, matches)
+		if dryRun {
+			continue
+		}
+		var batch []string
+		var keys []int64
+		flush := func() bool {
+			if len(batch) == 0 {
+				return true
+			}
+			resp, code, err := postNames(apiBase, who, fst.BgKey, batch)
+			switch {
+			case code == http.StatusForbidden:
+				// another PC's uploader holds this character: nothing marked, looked at again next hour
+				log.Printf("forever names: %s is shared from another PC's uploader: not sent", who)
+				return false
+			case code == http.StatusTooManyRequests:
+				log.Printf("forever names: the site took enough names for %s today: the rest go later", who)
+				return false
+			case err != nil:
+				log.Printf("forever names: upload failed: %v", err)
+				ok = false
+				return false
+			}
+			for _, k := range keys {
+				fst.NameSent[bgKey(who, k)] = true
+			}
+			if verbose {
+				log.Printf("forever names: sent %d, new on the board's list %d", len(batch), resp.New)
+			}
+			batch, keys = nil, nil
+			return true
+		}
+		failed := false
+		for _, w := range wins {
+			ns := names[w.Key]
+			if len(ns) == 0 {
+				continue
+			}
+			if len(ns) > bgNamesBatch {
+				ns = ns[:bgNamesBatch]
+			}
+			if len(batch)+len(ns) > bgNamesBatch && !flush() {
+				failed = true // the rest waits; the failed batch is not sent again now (Codex 12-02)
+				break
+			}
+			batch = append(batch, ns...)
+			keys = append(keys, w.Key)
+		}
+		if !failed && len(keys) > 0 {
+			flush()
+		}
+	}
+	return ok
+}
+
+// postNames sends the names with the sharing character (the site caps names per character and
+// day) and this PC's key; not the hidden realm, nothing about the matches.
+func postNames(apiBase, who, key string, names []string) (*bgResponse, int, error) {
+	body, _ := json.Marshal(map[string]any{"who": who, "key": key, "names": names})
+	req, err := http.NewRequest("POST", apiBase+"/api/forever/ingest/names", bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "voidscout-uploader/"+currentVersion)
+	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var out bgResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, resp.StatusCode, fmt.Errorf("decode response: %w", err)
+	}
+	return &out, resp.StatusCode, nil
 }
 
 func forgetSent(fst *foreverState, who string) {

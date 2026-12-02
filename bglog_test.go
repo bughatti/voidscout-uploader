@@ -69,6 +69,34 @@ func TestBgLogReader(t *testing.T) {
 	if f := splitLog(`SPELL_DAMAGE,a,"x, y",z`); len(f) != 4 || f[2] != "x, y" {
 		t.Fatalf("split: %q", f)
 	}
+	// names (the separate opt-in): other players inside the window AND inside its battleground only;
+	// not you, pets, creatures, the player hit before the match, nor anyone met in town during it
+	nr := newBgLogReader("Testy-Tester", []bgWindow{{From: at, To: at + 20*60, Key: at, MapID: 529}})
+	nr.names = map[int64]map[string]bool{}
+	ally := `"Ally-Friend-PvP-US",0x511,0x80000000`
+	town := `"Town-Person-PvP-US",0x511,0x80000000`
+	heal := func(who, whoN string) string {
+		return ts + "SPELL_HEAL," + foe + "," + foeN + "," + who + "," + whoN + `,2050,"Heal",0x2,` + ub(foe, "0000000000000000") + ",100,100,0,0,nil"
+	}
+	nr.line(ts + `ZONE_CHANGE,1,"Orgrimmar",0`)
+	nr.line(heal("Player-4-0000ABCD", town)) // in the window, but still in town
+	nr.line(ts + `ZONE_CHANGE,529,"Arathi Basin",0`)
+	for _, l := range append(lines, heal("Player-3-0000FFFF", ally)) {
+		nr.line(l)
+	}
+	nr.keepFileNames()
+	// another client's file at the same time in the same battleground map: never shows this character, so none kept
+	nr.line(ts + `ZONE_CHANGE,529,"Arathi Basin",0`)
+	nr.line(heal("Player-5-0000AAAB", `"Other-Client-PvP-US",0x511,0x80000000`))
+	nr.keepFileNames()
+	if got := nr.names[at]; len(got) != 2 || !got["Foe-Enemy"] || !got["Ally-Friend"] {
+		t.Fatalf("names: %v", got)
+	}
+	for _, c := range [][3]string{{"Player-1", "Name-Surname-PvP-US", "Name-Surname"}, {"Player-1", "Solo", ""}, {"Pet-1", "A-B", ""}, {"Player-1", "Bad Name-X", ""}} {
+		if got := playerName(c[0], c[1]); got != c[2] {
+			t.Fatalf("playerName(%q, %q) = %q, want %q", c[0], c[1], got, c[2])
+		}
+	}
 }
 
 func TestLogTime(t *testing.T) {
@@ -160,5 +188,40 @@ func TestBgUploadReal(t *testing.T) {
 	before := len(fst.BgSent)
 	if !runForeverBgsOnce(fst, tmp, logsDir, api, false, true) || len(fst.BgSent) != before {
 		t.Fatal("second pass changed what was sent")
+	}
+}
+
+// TestBgNamesReal counts the names a real VoidHonor.lua + Logs folder would share (VSU_VH, VSU_LOGS);
+// it prints counts only.
+func TestBgNamesReal(t *testing.T) {
+	vhPath, logsDir := os.Getenv("VSU_VH"), os.Getenv("VSU_LOGS")
+	if vhPath == "" || logsDir == "" {
+		t.Skip("set VSU_VH and VSU_LOGS to run")
+	}
+	vh, err := parseVoidHonor(vhPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for who, ms := range vh.matches {
+		var wins []bgWindow
+		for _, m := range ms {
+			if m.Mins > 0 {
+				wins = append(wins, bgWindow{From: m.At, To: m.At + int64(m.Mins)*60, Key: m.At, Mins: int64(m.Mins), MapID: m.MapID})
+			}
+		}
+		start := time.Now()
+		names, err := readBgNames(logsDir, who, wins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all := map[string]bool{}
+		most := 0
+		for _, ns := range names {
+			most = max(most, len(ns))
+			for _, n := range ns {
+				all[n] = true
+			}
+		}
+		t.Logf("%d matches, %d with names, %d different players (most in one match %d), %s", len(wins), len(names), len(all), most, time.Since(start).Round(time.Millisecond))
 	}
 }

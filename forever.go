@@ -38,6 +38,9 @@ type foreverState struct {
 	BgWithdrawn map[string]bool `json:"bg_withdrawn,omitempty"`
 	// this PC's random key: the server lets only it add to or delete what it shared
 	BgKey string `json:"bg_key,omitempty"`
+	// "Share names of players in my battlegrounds" (foreverbgs.go): "Name-Surname|start" -> its names were sent
+	// (or no log ever covered it)
+	NameSent map[string]bool `json:"name_sent,omitempty"`
 }
 
 func foreverStatePath() string {

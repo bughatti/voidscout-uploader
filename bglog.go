@@ -3,8 +3,9 @@ package main
 // Your own totals for each WoW Forever battleground, read from your combat logs
 // (2026-12-02, for "Share my battlegrounds"). Only YOUR numbers leave the PC: damage you
 // (and your pets) did, the part of it on enemy players, healing that landed, damage taken,
-// killing blows, deaths and your biggest damage spells. No other player's name or numbers
-// are sent.
+// killing blows, deaths and your biggest damage spells. No other player's numbers are sent;
+// other players' names only for the separate opt-in "Share names of players in my
+// battlegrounds" (readBgNames, foreverbgs.go), and then nothing but the names.
 //
 // Log facts (WoW Forever 1.60.1, COMBAT_LOG_VERSION 22, measured 12-02):
 //   - a line is "11/27/2026 13:34:56.430-7  EVENT,fields": local time + UTC offset (hours);
@@ -53,6 +54,7 @@ type bgWindow struct {
 	From, To int64 // unix seconds
 	Key      int64 // the match's start (its id)
 	Mins     int64 // its length
+	MapID    int   // its instance (529 Arathi Basin...): names are read only while the log is in it
 }
 
 // splitLog splits the fields of a log line (after the event's time) at commas outside quotes.
@@ -164,32 +166,68 @@ type bgLogReader struct {
 	pets map[string]bool
 	wins []bgWindow
 	out  map[int64]*BgLog
+	// other players seen in each window ("Name-Surname"), only for "Share names of players in my
+	// battlegrounds" (foreverbgs.go); nil = not collected
+	names map[int64]map[string]bool
+	zone  int // the instance the last ZONE_CHANGE line named in the file being read (0 = unknown)
+	// names seen in the file being read, kept only for windows where that same file also shows
+	// this character (two game clients logging at once write two files: Codex 12-02)
+	fileNames map[int64]map[string]bool
+	fileMe    map[int64]bool
 }
 
 func newBgLogReader(who string, wins []bgWindow) *bgLogReader {
 	sort.Slice(wins, func(i, j int) bool { return wins[i].From < wins[j].From })
-	return &bgLogReader{who: who, pets: map[string]bool{}, wins: wins, out: map[int64]*BgLog{}}
+	return &bgLogReader{who: who, pets: map[string]bool{}, wins: wins, out: map[int64]*BgLog{},
+		fileNames: map[int64]map[string]bool{}, fileMe: map[int64]bool{}}
+}
+
+// playerName turns a log name "Name-Surname-PvP-US" into "Name-Surname" ("" when it isn't one:
+// a creature, a pet, or no surname).
+func playerName(guid, name string) string {
+	if !strings.HasPrefix(guid, "Player-") {
+		return ""
+	}
+	p := strings.Split(name, "-")
+	if len(p) < 2 || p[0] == "" || p[1] == "" || strings.ContainsAny(p[0]+p[1], " ,\"'") {
+		return ""
+	}
+	return p[0] + "-" + p[1]
+}
+
+func (r *bgLogReader) addName(key int64, guid, name string) {
+	n := playerName(guid, name)
+	if n == "" || r.isMine(name) {
+		return
+	}
+	s := r.fileNames[key]
+	if s == nil {
+		s = map[string]bool{}
+		r.fileNames[key] = s
+	}
+	s[n] = true
 }
 
 func (r *bgLogReader) isMine(name string) bool {
 	return name == r.who || strings.HasPrefix(name, r.who+"-")
 }
 
-func (r *bgLogReader) window(t int64) *BgLog {
-	for _, w := range r.wins {
+func (r *bgLogReader) window(t int64) (*BgLog, *bgWindow) {
+	for i := range r.wins {
+		w := &r.wins[i]
 		if t >= w.From && t <= w.To {
 			l := r.out[w.Key]
 			if l == nil {
 				l = &BgLog{spells: map[string]int64{}, mins: w.Mins}
 				r.out[w.Key] = l
 			}
-			return l
+			return l, w
 		}
 		if w.From > t {
 			break
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (r *bgLogReader) line(line string) {
@@ -197,19 +235,39 @@ func (r *bgLogReader) line(line string) {
 	if sep < 0 {
 		return
 	}
+	rest := line[sep+2:]
+	if strings.HasPrefix(rest, "ZONE_CHANGE,") {
+		// "ZONE_CHANGE,529,"Arathi Basin",0": which instance the log is in from here on
+		if f := splitLog(strings.TrimRight(rest, "\r\n")); len(f) >= 2 {
+			// a new instance starts a new stretch: names seen so far count only if this character
+			// showed up in that same stretch (Codex 12-02: a client that saw them, then left)
+			r.keepFileNames()
+			r.zone, _ = strconv.Atoi(f[1])
+		}
+		return
+	}
 	t, ok := logTime(line[:sep])
 	if !ok {
 		return
 	}
-	l := r.window(t)
+	l, w := r.window(t)
 	if l == nil {
 		return
 	}
-	f := splitLog(strings.TrimRight(line[sep+2:], "\r\n"))
+	f := splitLog(strings.TrimRight(rest, "\r\n"))
 	if len(f) < 9 {
 		return
 	}
 	ev, src, srcName, dst, dstName, dstFlags := f[0], f[1], f[2], f[5], f[6], f[7]
+	// names: only while the log is inside this match's own battleground (a window can also hold
+	// time in town: 526 names in one "match" before this check, 12-02)
+	if r.names != nil && w.MapID > 0 && r.zone == w.MapID {
+		if r.isMine(srcName) || r.isMine(dstName) {
+			r.fileMe[w.Key] = true
+		}
+		r.addName(w.Key, src, srcName)
+		r.addName(w.Key, dst, dstName)
+	}
 	if r.me == "" {
 		if r.isMine(srcName) && strings.HasPrefix(src, "Player-") {
 			r.me = src
@@ -322,8 +380,34 @@ var reLogName = regexp.MustCompile(`^WoWCombatLog-(\d{6})_(\d{6})\.txt$`)
 
 // readBgLogs reads every combat log in dir that can hold one of the windows.
 func readBgLogs(dir, who string, wins []bgWindow) (map[int64]*BgLog, error) {
+	r, err := scanBgLogs(dir, who, wins, false)
+	if err != nil || r == nil {
+		return map[int64]*BgLog{}, err
+	}
+	return r.finish(), nil
+}
+
+// readBgNames: the other players ("Name-Surname") each window's log lines name, by match start.
+func readBgNames(dir, who string, wins []bgWindow) (map[int64][]string, error) {
+	r, err := scanBgLogs(dir, who, wins, true)
+	out := map[int64][]string{}
+	if err != nil || r == nil {
+		return out, err
+	}
+	for k, s := range r.names {
+		ns := make([]string, 0, len(s))
+		for n := range s {
+			ns = append(ns, n)
+		}
+		sort.Strings(ns)
+		out[k] = ns
+	}
+	return out, nil
+}
+
+func scanBgLogs(dir, who string, wins []bgWindow, names bool) (*bgLogReader, error) {
 	if len(wins) == 0 {
-		return map[int64]*BgLog{}, nil
+		return nil, nil
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -334,6 +418,9 @@ func readBgLogs(dir, who string, wins []bgWindow) (map[int64]*BgLog, error) {
 		lo, hi = min64(lo, w.From), max64(hi, w.To)
 	}
 	r := newBgLogReader(who, wins)
+	if names {
+		r.names = map[int64]map[string]bool{}
+	}
 	for _, e := range entries {
 		n := e.Name()
 		if e.IsDir() || !strings.HasPrefix(n, "WoWCombatLog") || !strings.HasSuffix(n, ".txt") {
@@ -352,7 +439,7 @@ func readBgLogs(dir, who string, wins []bgWindow) (map[int64]*BgLog, error) {
 			return nil, err
 		}
 	}
-	return r.finish(), nil
+	return r, nil
 }
 
 func (r *bgLogReader) file(path string) error {
@@ -361,12 +448,34 @@ func (r *bgLogReader) file(path string) error {
 		return err
 	}
 	defer fh.Close()
+	r.zone = 0 // each file says where it is again
+	r.fileNames, r.fileMe = map[int64]map[string]bool{}, map[int64]bool{}
 	sc := bufio.NewScanner(fh)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
 		r.line(sc.Text())
 	}
+	r.keepFileNames()
 	return sc.Err()
+}
+
+// keepFileNames moves the file's names into names, for the windows this file showed the character in.
+func (r *bgLogReader) keepFileNames() {
+	if r.names == nil {
+		return
+	}
+	for k, s := range r.fileNames {
+		if !r.fileMe[k] {
+			continue
+		}
+		if r.names[k] == nil {
+			r.names[k] = map[string]bool{}
+		}
+		for n := range s {
+			r.names[k][n] = true
+		}
+	}
+	r.fileNames, r.fileMe = map[int64]map[string]bool{}, map[int64]bool{}
 }
 
 func min64(a, b int64) int64 {

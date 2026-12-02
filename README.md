@@ -24,6 +24,7 @@ The uploader will:
 - Upload new fights while uploads are allowed in VoidScout (nothing at all in local-only mode)
 - If you also play **WoW Forever**, upload your Forever fights too (only fights, and only if you allowed uploads in Forever's VoidScout). They're kept apart from retail and never count toward retail scores.
 - On **WoW Forever**, send the battlegrounds of each character you ticked **Share my battlegrounds on voidscout.io** for in VoidHonor (off until you tick it). Untick it and the uploader asks the site to delete them.
+- On **WoW Forever**, for characters you ticked **Share names of players in my battlegrounds** for in VoidHonor (off until you tick it), send the names of the players your combat log saw in that character's battlegrounds, so voidscout.io can look up their public PvP record on Blizzard (WoW Forever has no ladders to find players from).
 - Auto-update itself when new versions ship
 
 ## What about Windows SmartScreen warning?
@@ -56,6 +57,9 @@ Separately, only for WoW Forever characters you ticked **Share my battlegrounds*
 - **Your battlegrounds** from `VoidHonor.lua`: map, won or lost, minutes, Rank Points, Honor, honorable kills, your level
 - **Your own totals per match** read from your combat log on your PC: damage (and the part on enemy players), healing, damage taken, killing blows, deaths and your top 5 damage spells. The log itself is not uploaded, and no other player's name or numbers are sent.
 - A random key this PC makes once, so only this uploader can add to or delete that character's battlegrounds
+
+Separately, only for WoW Forever characters you ticked **Share names of players in my battlegrounds** for in VoidHonor:
+- **The names** (Name-Surname) of the players your combat log saw while that character was inside each of its battlegrounds, both sides, once per match, with that character's name and the same random key (the site takes at most 5,000 names per character a day). Nothing about the match or what anyone did, and the site doesn't keep who sent which name. Anyone can opt out at voidscout.io/opt-out.
 
 **Not uploaded:** chat messages, account credentials, bags, or any other files. Switching VoidScout to local-only stops all uploads.
 

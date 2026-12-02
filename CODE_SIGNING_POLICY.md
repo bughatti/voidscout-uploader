@@ -39,6 +39,10 @@ The uploader only talks to two places:
      honorable kills, level) and the player's own totals read from their combat log on the PC
      (damage, healing, damage taken, killing blows, deaths, top damage spells). The log itself
      and other players' names or numbers are not sent. Unticking it sends a deletion request;
+   - WoW Forever battleground names, only for characters ticked "Share names of players in my
+     battlegrounds" in VoidHonor: the Name-Surname of players the combat log saw while that
+     character was inside each of its battlegrounds, with the character's name and the PC's
+     random key. Nothing about the matches; the site doesn't keep who sent which name;
    - a deletion request, when the player chooses "Delete + go local" in the addon. This is
      sent even with uploads off, since it is the opt-out.
 
