@@ -2,12 +2,12 @@
 // and uploads scored fights to api.voidscout.io.
 //
 // Design:
-//   1. Find VoidScout.lua in the user's WoW install (auto-detect).
-//   2. Watch it for changes (fsnotify).
-//   3. On change, parse via gopher-lua, find fights newer than our last
-//      checkpoint, POST them as batches to /api/ingest/fight.
-//   4. Persist checkpoint to ~/.voidscout-uploader/state.json so we don't
-//      re-upload on restart.
+//  1. Find VoidScout.lua in the user's WoW install (auto-detect).
+//  2. Watch it for changes (fsnotify).
+//  3. On change, parse via gopher-lua, find fights newer than our last
+//     checkpoint, POST them as batches to /api/ingest/fight.
+//  4. Persist checkpoint to ~/.voidscout-uploader/state.json so we don't
+//     re-upload on restart.
 //
 // No HMAC — public endpoint with rate-limiting + sanity checks server-side.
 package main
@@ -51,7 +51,7 @@ const (
 	updateRepo          = "bughatti/voidscout-uploader" // public GitHub repo for releases
 	updateCheckTimeout  = 10 * time.Second
 	updateCheckInterval = 6 * time.Hour // re-check while running, not only at launch
-	currentVersion      = "0.4.9"       // bumped on each release; compared to GitHub
+	currentVersion      = "0.4.10"      // bumped on each release; compared to GitHub
 
 	// Combat log scan cadence — the addon auto-toggles /combatlog on
 	// encounter/run boundaries, so files appear and stabilize at that
@@ -141,8 +141,8 @@ type State struct {
 	// went up). A log that has grown since is re-sent; the server dedups fights
 	// by canonical fight id, so re-sending earlier encounters is harmless.
 	UploadedCombatLogSize map[string]int64 `json:"uploaded_combat_log_size,omitempty"`
-	UploadedRealm      string          `json:"uploaded_realm,omitempty"`       // last-known realm
-	UploadedRegion     string          `json:"uploaded_region,omitempty"`      // last-known region
+	UploadedRealm         string           `json:"uploaded_realm,omitempty"`  // last-known realm
+	UploadedRegion        string           `json:"uploaded_region,omitempty"` // last-known region
 	// Per-file retry state. Empty/missing entries mean "go ahead and try."
 	CombatLogRetry map[string]*CombatLogRetry `json:"combat_log_retry,omitempty"`
 	// VRT Session Recorder uploads — session_id -> uploaded? Tracked here
@@ -398,10 +398,43 @@ func performAutoUpdate(verbose bool) {
 
 // syncWriter forces an fsync after every Write so log output is visible to
 // `tail -f` immediately rather than sitting in the kernel page cache.
-type syncWriter struct{ f *os.File }
+// syncWriter writes the log file, flushed per line, and keeps it small (2026-12-31: it had grown to 40 MB): past
+// logMaxBytes the file moves to <log>.old (replacing the previous one) and a fresh one starts, so at most ~2x is kept.
+type syncWriter struct {
+	f    *os.File
+	path string
+	size int64
+}
+
+const logMaxBytes = 5 << 20
+
+func openLogFile(path string) (*syncWriter, error) {
+	if st, err := os.Stat(path); err == nil && st.Size() > logMaxBytes {
+		_ = os.Rename(path, path+".old")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	w := &syncWriter{f: f, path: path}
+	if st, err := f.Stat(); err == nil {
+		w.size = st.Size()
+	}
+	return w, nil
+}
 
 func (w *syncWriter) Write(p []byte) (int, error) {
+	if w.path != "" && w.size+int64(len(p)) > logMaxBytes {
+		_ = w.f.Close()
+		_ = os.Rename(w.path, w.path+".old")
+		if f, err := os.OpenFile(w.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+			w.f, w.size = f, 0
+		} else if f, err2 := os.OpenFile(w.path+".old", os.O_APPEND|os.O_WRONLY, 0o644); err2 == nil {
+			w.f = f // (couldn't start a new file: keep writing to the old one)
+		}
+	}
 	n, err := w.f.Write(p)
+	w.size += int64(n)
 	_ = w.f.Sync()
 	return n, err
 }
@@ -739,12 +772,12 @@ func main() {
 	// Optional file logging — bypasses any shell-redirection buffering
 	// when running as a background daemon. Auto-flushes per Printf.
 	if *logPath != "" {
-		f, err := os.OpenFile(*logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		w, err := openLogFile(*logPath)
 		if err != nil {
 			log.Fatalf("open log: %v", err)
 		}
-		defer f.Close()
-		log.SetOutput(&syncWriter{f: f})
+		defer func() { _ = w.f.Close() }()
+		log.SetOutput(w)
 	}
 	log.Printf("VoidScout Uploader v%s starting (api=%s)", currentVersion, *apiBase)
 
@@ -1554,7 +1587,9 @@ func runProfileBatch(svPath, apiBase string, lastUploadedLastSeen map[string]int
 			continue
 		}
 		// Re-upload only when the addon's last_seen advanced past what we sent.
-		if prev, ok := lastUploadedLastSeen[p.Slug]; ok && p.LastSeen > 0 && p.LastSeen <= prev {
+		// (a profile without a last_seen counts as sent once it went up: 12-31, one such profile was re-sent every
+		// 5 minutes because only last_seen > 0 could ever be skipped)
+		if prev, ok := lastUploadedLastSeen[p.Slug]; ok && p.LastSeen <= prev {
 			skippedNoChange++
 			continue
 		}
@@ -1871,14 +1906,20 @@ const combatLogMaxChunkBytes = int64(95 * 1024 * 1024)
 
 // computeBackoff maps {http status, attempt#} → next-eligible-time offset.
 // 429: rate-limited. Server's per-char cap is 200/day; once we hit it, no
-//      point retrying for hours. Step: 5 min, 15 min, 1 hr, 6 hr, 24 hr.
+//
+//	point retrying for hours. Step: 5 min, 15 min, 1 hr, 6 hr, 24 hr.
+//
 // 413: payload too big for Cloudflare. We've already switched to chunking
-//      mode if it's possible — a 413 on the chunked path means the chunk
-//      itself is bigger than 100 MB, can't fix at runtime. 24 hr cooldown
-//      so we don't spam the log.
+//
+//	mode if it's possible — a 413 on the chunked path means the chunk
+//	itself is bigger than 100 MB, can't fix at runtime. 24 hr cooldown
+//	so we don't spam the log.
+//
 // 5xx: server-side issue. Short retry — 1 min, 5 min, 30 min, 2 hr.
 // 4xx other: client mistake we can't fix. Long cooldown — 6 hr — so the
-//      user has time to read the error before we retry.
+//
+//	user has time to read the error before we retry.
+//
 // 0 (transport error): network hiccup. Short retry — 30s, 2m, 10m, 1h.
 func computeBackoff(code, attempt int) time.Duration {
 	if attempt < 1 {
